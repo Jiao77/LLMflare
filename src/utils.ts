@@ -77,11 +77,14 @@ export async function readJson<T>(request: Request, maxBytes = 1_000_000): Promi
     offset += chunk.byteLength;
   }
   const text = new TextDecoder().decode(merged);
+  let value: unknown;
   try {
-    return JSON.parse(text) as T;
+    value = JSON.parse(text);
   } catch {
     throw new HttpError(400, "请求体不是有效的 JSON 格式");
   }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "请求体必须是 JSON 对象");
+  return value as T;
 }
 
 export function cors(request: Request, response: Response): Response {

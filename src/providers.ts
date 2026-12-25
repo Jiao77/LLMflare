@@ -300,26 +300,24 @@ function upstreamHeaders(provider: Provider): Headers {
   return headers;
 }
 
-export async function proxyOpenAICompatible(provider: Provider, body: GatewayRequest, endpoint: "chat/completions" | "responses", signal?: AbortSignal, firstByteTimeoutMs?: number): Promise<Response> {
+const UPSTREAM_HEADERS_TIMEOUT_MS = 60_000;
+
+export async function proxyOpenAICompatible(provider: Provider, body: GatewayRequest, endpoint: "chat/completions" | "responses", signal?: AbortSignal): Promise<Response> {
   const defaults = providerBaseUrl(provider);
   if (!defaults) return error("提供商缺少 Base URL", 500, "configuration_error");
   const target = `${defaults.replace(/\/$/, "")}/${endpoint}`;
-  const controller = new AbortController();
-  let timedOut = false;
-  const relayAbort = () => controller.abort(signal?.reason);
-  if (signal?.aborted) relayAbort();
-  else signal?.addEventListener("abort", relayAbort, { once: true });
-  const timeout = firstByteTimeoutMs ? setTimeout(() => { timedOut = true; controller.abort(new DOMException("Upstream first-byte timeout", "TimeoutError")); }, firstByteTimeoutMs) : undefined;
+  const deadline = new AbortController();
+  const upstreamSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  const timeout = setTimeout(() => deadline.abort(new DOMException("Upstream headers timeout", "TimeoutError")), UPSTREAM_HEADERS_TIMEOUT_MS);
   try {
-    const upstream = await fetch(target, { method: "POST", headers: upstreamHeaders(provider), body: JSON.stringify(upstreamPayload(provider, body, endpoint)), signal: controller.signal });
+    const upstream = await fetch(target, { method: "POST", headers: upstreamHeaders(provider), body: JSON.stringify(upstreamPayload(provider, body, endpoint)), signal: upstreamSignal });
     return new Response(upstream.body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") || "application/json", "cache-control": "no-store", "x-llm-provider": provider.id } });
   } catch (cause) {
-    if (!timedOut) throw cause;
-    const seconds = Math.round((firstByteTimeoutMs || 0) / 1000);
-    return json({ error: { message: `上游等待首字节超过 ${seconds} 秒`, type: "upstream_timeout", code: 504 } }, 504, { "x-llm-provider": provider.id });
+    if (signal?.aborted) throw cause;
+    if (!deadline.signal.aborted) return error("无法连接上游提供商", 502, "upstream_error");
+    return json({ error: { message: `上游等待首字节超过 ${UPSTREAM_HEADERS_TIMEOUT_MS / 1000} 秒`, type: "upstream_timeout", code: 504 } }, 504, { "x-llm-provider": provider.id });
   } finally {
-    if (timeout !== undefined) clearTimeout(timeout);
-    signal?.removeEventListener("abort", relayAbort);
+    clearTimeout(timeout);
   }
 }
 
@@ -340,7 +338,7 @@ export async function runWorkersAI(env: Env, provider: Provider, body: GatewayRe
   const source = shape === "chat" ? body : messagesToChat(body);
   const input = {
     messages: toMessages(source),
-    max_tokens: source.max_tokens ?? source.max_output_tokens,
+    max_tokens: source.max_tokens ?? source.max_output_tokens ?? source.max_completion_tokens,
     stream: Boolean(source.stream),
     tools: source.tools,
     tool_choice: source.tool_choice,
@@ -470,8 +468,12 @@ export function chatToMessagesPayload(data: Record<string, unknown>): Record<str
   else if (finishReason === "content_filter") stop_reason = "refusal";
 
   const rawUsage = (data.usage && typeof data.usage === "object" ? data.usage : {}) as Record<string, unknown>;
-  const inputTokens = typeof rawUsage.prompt_tokens === "number" ? rawUsage.prompt_tokens : (typeof rawUsage.input_tokens === "number" ? rawUsage.input_tokens : 0);
-  const outputTokens = typeof rawUsage.completion_tokens === "number" ? rawUsage.completion_tokens : (typeof rawUsage.output_tokens === "number" ? rawUsage.output_tokens : 0);
+  const tokens = extractTokenUsage({ usage: rawUsage });
+  const usage = {
+    ...(tokens.inputTokens !== null ? { input_tokens: tokens.inputTokens } : {}),
+    ...(tokens.outputTokens !== null ? { output_tokens: tokens.outputTokens } : {}),
+    ...(tokens.totalTokens !== null ? { total_tokens: tokens.totalTokens } : {}),
+  };
 
   return {
     id: typeof data.id === "string" ? data.id : `msg_${crypto.randomUUID()}`,
@@ -481,7 +483,7 @@ export function chatToMessagesPayload(data: Record<string, unknown>): Record<str
     content,
     stop_reason,
     stop_sequence: null,
-    usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+    ...(Object.keys(usage).length ? { usage } : {}),
   };
 }
 
@@ -524,11 +526,12 @@ export function chatToResponsesPayload(data: Record<string, unknown>): Record<st
       content: [{ type: "output_text", text: "", annotations: [] }],
     });
   }
-  const status = choice.finish_reason === "content_filter" ? "failed" : "completed";
+  const status = choice.finish_reason === "length" ? "incomplete" : choice.finish_reason === "content_filter" ? "failed" : "completed";
   return {
     id: typeof data.id === "string" ? data.id : `resp_${crypto.randomUUID()}`,
     object: "response",
     status,
+    ...(status === "incomplete" ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
     model: typeof data.model === "string" ? data.model : "",
     output,
     output_text: text,

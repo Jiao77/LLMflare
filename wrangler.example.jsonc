@@ -6,6 +6,8 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
+  "secrets": { "required": ["ADMIN_TOKEN"] },
+  "triggers": { "crons": ["23 3 * * *"] },
   "vars": {
     "MONTHLY_QUOTA_INCLUDE_ESTIMATES": "true"
   },

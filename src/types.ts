@@ -28,7 +28,6 @@ export interface ClientKey {
   id: string;
   name: string;
   hash: string;
-  key?: string;
   prefix: string;
   enabled: boolean;
   createdAt: string;
@@ -59,6 +58,7 @@ export interface GatewayRequest {
 }
 
 export interface UsageEvent {
+  quotaId?: string;
   clientKeyId: string;
   endpoint: string;
   providerId: string;

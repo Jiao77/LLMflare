@@ -15,15 +15,18 @@ async function environment(d1Healthy = true): Promise<Env> {
   const clientKey = { id: "key-1", name: "Test", hash: await sha256("test-key"), prefix: "test", enabled: true, createdAt: "2026-08-26T00:00:00Z" };
   return {
     CONFIG: { get: vi.fn(async (key: string) => key === "providers:v1" ? [testProvider()] : [clientKey]) },
-    USAGE: {
-      prepare: vi.fn(() => ({
+    USAGE: (() => {
+      const prepare = vi.fn((query: string) => ({
         bind: () => ({
           run: async () => ({}),
-          first: async () => d1Healthy ? { result: 1 } : Promise.reject(new Error("D1 connection lost")),
+          first: async () => query.includes("client_key_migration")
+            ? { id: "key-1", name: "Test", hash: await sha256("test-key"), prefix: "test", enabled: 1, createdAt: "2026-08-26T00:00:00Z" }
+            : d1Healthy ? { result: 1 } : Promise.reject(new Error("D1 connection lost")),
         }),
         first: async () => d1Healthy ? { result: 1 } : Promise.reject(new Error("D1 connection lost")),
-      })),
-    },
+      }));
+      return { prepare, withSession: vi.fn(() => ({ prepare })) };
+    })(),
     ASSETS: { fetch: vi.fn(async () => new Response("not found", { status: 404 })) },
   } as unknown as Env;
 }
@@ -72,7 +75,7 @@ describe("non-streaming tool and usage translation", () => {
       { type: "text", text: "Checking weather..." },
       { type: "tool_use", id: "call_abc", name: "get_weather", input: { city: "Hangzhou" } },
     ]);
-    expect(body.usage).toEqual({ input_tokens: 12, output_tokens: 18 });
+    expect(body.usage).toMatchObject({ input_tokens: 12, output_tokens: 18 });
   });
 
   it("converts tool_calls in non-streaming Chat completions to Responses format", async () => {

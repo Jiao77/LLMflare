@@ -1,3 +1,5 @@
+import { extractTokenUsage } from "./usage";
+
 type JsonObject = Record<string, unknown>;
 
 interface SseFrame {
@@ -10,10 +12,26 @@ interface SseMapper {
   end(): string[];
 }
 
-interface TokenUsage {
-  input: number;
-  output: number;
-  total: number;
+type TokenUsage = ReturnType<typeof extractTokenUsage>;
+const EMPTY_USAGE: TokenUsage = { inputTokens: null, outputTokens: null, totalTokens: null };
+
+function updateUsage(previous: TokenUsage, payload: JsonObject): TokenUsage {
+  const next = extractTokenUsage(payload);
+  return {
+    inputTokens: next.inputTokens ?? previous.inputTokens,
+    outputTokens: next.outputTokens ?? previous.outputTokens,
+    totalTokens: next.totalTokens ?? previous.totalTokens,
+  };
+}
+
+function mappedUsage(usage: TokenUsage, chat = false): JsonObject | null {
+  const { inputTokens, outputTokens, totalTokens } = usage;
+  if (inputTokens === null && outputTokens === null && totalTokens === null) return null;
+  return {
+    ...(inputTokens !== null ? { [chat ? "prompt_tokens" : "input_tokens"]: inputTokens } : {}),
+    ...(outputTokens !== null ? { [chat ? "completion_tokens" : "output_tokens"]: outputTokens } : {}),
+    ...(totalTokens !== null ? { total_tokens: totalTokens } : {}),
+  };
 }
 
 const encoder = new TextEncoder();
@@ -117,13 +135,6 @@ function transformedSse(upstream: Response, mapper: SseMapper): Response {
   return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers });
 }
 
-function openAIUsage(payload: JsonObject): TokenUsage {
-  const usage = object(payload.usage) || {};
-  const input = number(usage.prompt_tokens ?? usage.input_tokens);
-  const output = number(usage.completion_tokens ?? usage.output_tokens);
-  return { input, output, total: number(usage.total_tokens) || input + output };
-}
-
 function stopReason(value: unknown): string {
   if (value === "length") return "max_tokens";
   if (value === "tool_calls" || value === "function_call") return "tool_use";
@@ -140,7 +151,7 @@ class ChatToMessagesMapper implements SseMapper {
   private readonly openBlocks = new Set<number>();
   private readonly tools = new Map<number, { block: number; id: string; name: string; started: boolean }>();
   private finishReason: unknown = null;
-  private usage: TokenUsage = { input: 0, output: 0, total: 0 };
+  private usage: TokenUsage = EMPTY_USAGE;
   private id = this.fallbackId;
 
   constructor(private readonly model: string) {}
@@ -202,7 +213,7 @@ class ChatToMessagesMapper implements SseMapper {
     output.push(sse("message_delta", {
       type: "message_delta",
       delta: { stop_reason: stopReason(this.finishReason), stop_sequence: null },
-      usage: { input_tokens: this.usage.input, output_tokens: this.usage.output },
+      usage: mappedUsage(this.usage) ?? {},
     }));
     output.push(sse("message_stop", { type: "message_stop" }));
     return output;
@@ -217,8 +228,7 @@ class ChatToMessagesMapper implements SseMapper {
       this.finalized = true;
       return [sse("error", { type: "error", error: payload.error })];
     }
-    const usage = openAIUsage(payload);
-    if (usage.input || usage.output || usage.total) this.usage = usage;
+    this.usage = updateUsage(this.usage, payload);
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
     const output: string[] = [];
     for (const rawChoice of choices) {
@@ -265,13 +275,18 @@ class ChatToResponsesMapper implements SseMapper {
   private messageOutputIndex = -1;
   private readonly tools = new Map<number, ResponseToolState>();
   private finishReason: unknown = null;
-  private usage: TokenUsage = { input: 0, output: 0, total: 0 };
+  private usage: TokenUsage = EMPTY_USAGE;
   private sequence = 0;
 
   constructor(model: string) { this.model = model; }
 
   private response(status: string, output: unknown[] = []): JsonObject {
-    return { id: this.id, object: "response", created_at: Math.floor(Date.now() / 1000), status, model: this.model, output, usage: { input_tokens: this.usage.input, output_tokens: this.usage.output, total_tokens: this.usage.total } };
+    return {
+      id: this.id, object: "response", created_at: Math.floor(Date.now() / 1000), status,
+      ...(status === "incomplete" ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+      model: this.model, output,
+      usage: mappedUsage(this.usage),
+    };
   }
 
   private event(type: string, payload: JsonObject): string {
@@ -347,8 +362,9 @@ class ChatToResponsesMapper implements SseMapper {
       output.push(this.event("response.output_item.done", { output_index: state.outputIndex, item }));
       completedItems.push(item);
     }
-    const status = this.finishReason === "content_filter" ? "failed" : "completed";
-    output.push(this.event("response.completed", { response: this.response(status, completedItems) }));
+    const status = this.finishReason === "length" ? "incomplete" : this.finishReason === "content_filter" ? "failed" : "completed";
+    const event = status === "incomplete" ? "response.incomplete" : status === "failed" ? "response.failed" : "response.completed";
+    output.push(this.event(event, { response: this.response(status, completedItems) }));
     return output;
   }
 
@@ -361,8 +377,7 @@ class ChatToResponsesMapper implements SseMapper {
       this.finalized = true;
       return [this.event("error", { error: payload.error })];
     }
-    const usage = openAIUsage(payload);
-    if (usage.input || usage.output || usage.total) this.usage = usage;
+    this.usage = updateUsage(this.usage, payload);
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
     const output: string[] = [];
     for (const rawChoice of choices) {
@@ -410,12 +425,8 @@ class WorkersAIToChatMapper implements SseMapper {
     if (typeof payload.response === "string" && payload.response) {
       output.push(`data: ${JSON.stringify({ id: this.id, object: "chat.completion.chunk", model: this.model, choices: [{ index: 0, delta: { content: payload.response }, finish_reason: null }] })}\n\n`);
     }
-    const usage = object(payload.usage);
-    if (usage) {
-      const promptTokens = number(usage.prompt_tokens ?? usage.input_tokens);
-      const completionTokens = number(usage.completion_tokens ?? usage.output_tokens);
-      output.push(`data: ${JSON.stringify({ id: this.id, object: "chat.completion.chunk", model: this.model, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: number(usage.total_tokens) || promptTokens + completionTokens } })}\n\n`);
-    }
+    const usage = mappedUsage(extractTokenUsage(payload), true);
+    if (usage) output.push(`data: ${JSON.stringify({ id: this.id, object: "chat.completion.chunk", model: this.model, choices: [], usage })}\n\n`);
     return output;
   }
 

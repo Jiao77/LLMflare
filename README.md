@@ -29,7 +29,7 @@ Free LLM API aggregator powered by Cloudflare Workers. Run multiple providers be
 
 ## 请求架构
 
-LLMflare 把客户端鉴权、模型路由、协议适配和用量统计放在同一个 Worker 中。客户端只持有 `llmf_` 访问密钥；Provider Key 留在部署者自己的 Cloudflare KV，Prompt 与回复正文不会写入 D1。
+LLMflare 把客户端鉴权、模型路由、协议适配和用量统计放在同一个 Worker 中。客户端只持有 `llmf_` 访问密钥；Provider Key 留在部署者自己的 Cloudflare KV，客户端密钥哈希与额度账本保存在 D1，Prompt 与回复正文不会写入 D1。
 
 ```mermaid
 flowchart LR
@@ -42,7 +42,7 @@ flowchart LR
     Pass --> Providers[Gemini / Groq / OpenRouter / NVIDIA / Workers AI / ...]
     Convert --> Providers
     Providers -->|JSON 或 SSE| Worker
-    Worker -. 元数据 .-> D1[(D1 用量统计)]
+    Worker -. 用量与额度账本 .-> D1[(D1: 用量统计 / 客户端密钥 / 配额)]
     Worker -->|JSON 或逐事件 SSE| Client
     KV[(KV: Provider 配置与 Key)] -.-> Route
 ```
@@ -51,12 +51,12 @@ flowchart LR
 
 ## 3 分钟快速开始
 
-需要 Node.js 20+、Cloudflare 账号，以及至少一个 AI Provider 的 API Key。建议先使用带免费额度的 Provider 完成部署和测试。
+需要 Node.js 22.13+（22 系列）或 24+、Cloudflare 账号，以及至少一个 AI Provider 的 API Key。建议先使用带免费额度的 Provider 完成部署和测试。
 
 ```bash
 git clone https://github.com/Jiao77/LLMflare.git
 cd LLMflare
-npm install
+npm ci
 npx wrangler login
 cp wrangler.example.jsonc wrangler.jsonc
 npx wrangler kv namespace create CONFIG
@@ -171,7 +171,7 @@ Provider 配置字段可参考 [Codex Configuration Reference](https://developer
 
 ### Claude Code
 
-Claude Code 使用 Anthropic Messages 协议。LLMflare 为这类长会话补齐了工具调用双向转换、Anthropic SSE 事件、错误类型映射，并为 NVIDIA Messages 请求设置 60 秒首字节截止时间，避免上游 524/长时间无响应让 Agent 一直挂起。
+Claude Code 使用 Anthropic Messages 协议。LLMflare 为这类长会话补齐了工具调用双向转换、Anthropic SSE 事件和错误类型映射。HTTP 上游在 60 秒内未返回响应头时，网关返回 504；此超时不限制已开始的流，也不适用于原生 Workers AI Binding。
 
 ```mermaid
 flowchart LR
@@ -272,7 +272,7 @@ npx wrangler deploy
 
 `ADMIN_TOKEN` 是后台管理员凭据。不要提交到 Git、写进前端代码，或与客户端访问密钥混用。
 
-新增迁移后应再次执行同一条 `d1 migrations apply` 命令。客户端限制达到阈值时返回 HTTP 429；月度 Token 按 UTC 自然月统计，过去 24 小时请求限制采用滚动窗口。Token 限制依据已完成请求的统计，因此并发中的请求可能造成少量超额；如需严格财务上限，仍应同时在上游 Provider 关闭 Pay-as-you-go 或设置消费上限。
+新增迁移后应再次执行同一条 `d1 migrations apply` 命令。客户端限制达到阈值时返回 HTTP 429；月度 Token 按 UTC 自然月统计，过去 24 小时请求限制采用滚动窗口。请求名额在 D1 中原子预占；月度 Token 基于响应后的实际或估算用量结算，进行中的并发请求和单个请求本身仍可能导致超额；如需严格财务上限，仍应同时在上游 Provider 关闭 Pay-as-you-go 或设置消费上限。
 
 #### 月度 Token 配额是否包含估算
 
@@ -284,7 +284,15 @@ npx wrangler deploy
 
 将示例配置中的值改为 `"false"` 即可关闭。开关适用于所有 Provider、流式和非流式请求，不影响每日请求数、每分钟请求数或单次输出限制。关闭后，不报告用量的上游不受完整的月度 Token 配额约束，应同时配置请求数限制或上游消费上限。
 
-更新已有部署时，必须先应用 `0004_known_tokens.sql` 迁移，再部署新 Worker。迁移保留历史精确用量；历史 `mixed` 记录无法可靠区分已知和估算部分，因此关闭估算时不计入这些旧记录。切换开关会重新按当前策略计算本月已有记录，不会修改看板数据。
+切换开关会重新按当前策略计算本月已有记录，不会修改看板数据。迁移保留历史精确用量；对于无法可靠区分已知和估算部分的旧 `mixed` 记录，关闭估算时不计入这些旧记录。
+
+#### 升级已有部署
+
+1. **先应用 D1 迁移，再部署 Worker**：运行 `npx wrangler d1 migrations apply USAGE --remote`，确认已应用 `0004_known_tokens.sql` 和 `0005_client_keys_and_quota.sql`。建议在低流量窗口内连续完成这两步，避免旧 Worker 在迁移回填后继续产生未进入新账本的用量。
+2. 将示例配置里的 `triggers.crons` 合入自己的 `wrangler.jsonc`，用于每天清理过期配额记录。
+3. 首次使用已有客户端密钥或打开后台密钥列表时，Worker 会从 KV 导入密钥哈希和限额，并在成功后删除旧 KV 条目。用旧客户端验证一次；不要直接回滚到仍读 KV 的旧版本。如果旧明文曾被后台查询或备份，建议轮换密钥。
+
+本地开发可直接运行 `npm ci`、`npm test` 和 `npm run check`；检查会用示例配置生成类型并执行 dry-run，不需要 Cloudflare 登录。
 
 ### 4. 绑定域名（可选）
 
@@ -293,8 +301,8 @@ npx wrangler deploy
 ## 数据与安全
 
 - Provider API Key 保存在你自己的 Cloudflare KV 中。
-- 客户端访问密钥仅保存哈希，后台不会再次展示完整值。
-- Prompt、模型回复与流式内容不会写入统计数据库。
+- 客户端访问密钥在 D1 中仅保存哈希；完整明文只在创建响应中返回一次，列表只显示前缀。
+- Prompt、模型回复与流式内容不会写入统计数据库；D1 另保存客户端 Key 哈希和额度账本。
 - 用量记录只包含 Provider、模型、Token、状态码、耗时、首字延迟和 TPS 等元数据。
 - 建议限制后台访问、定期轮换 `ADMIN_TOKEN`，并为公开部署配置 Cloudflare Access 或 WAF 规则。
 - 如果接入收费 Provider，请使用独立、低额度、可随时撤销的 API Key，并在上游设置消费上限和告警；不要将绑定高额余额的主 Key 放入公开网关。
