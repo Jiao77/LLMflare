@@ -59,7 +59,7 @@ const EMPTY_USAGE: TokenUsage = { inputTokens: null, outputTokens: null, totalTo
 const MAX_JSON_CAPTURE = 2_000_000;
 
 function finiteToken(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -137,7 +137,7 @@ interface UsageWriterEnv {
 }
 
 async function writeUsage(env: UsageWriterEnv, event: UsageEvent, measurement: UsageMeasurement): Promise<void> {
-  await env.USAGE.prepare(`
+  const insert = env.USAGE.prepare(`
     INSERT INTO usage_events (
       id, created_at, client_key_id, endpoint, provider_id, provider_name, provider_type,
       model, status, latency_ms, input_tokens, output_tokens, total_tokens, streaming,
@@ -150,7 +150,15 @@ async function writeUsage(env: UsageWriterEnv, event: UsageEvent, measurement: U
     measurement.outputTokens, measurement.totalTokens, event.streaming ? 1 : 0,
     measurement.firstTokenMs, measurement.durationMs, measurement.outputTps,
     measurement.usageSource, measurement.completed ? 1 : 0, measurement.knownTokens,
-  ).run();
+  );
+  if (event.quotaId) {
+    // Uncapped keys have no admission row, but retain recent usage in case a
+    // cap is added later. A capped key keeps its original admission time.
+    await env.USAGE.prepare(`INSERT INTO client_quota_events (id, client_key_id, admitted_at, total_tokens, known_tokens)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET total_tokens = excluded.total_tokens, known_tokens = excluded.known_tokens`)
+      .bind(event.quotaId, event.clientKeyId, event.startedAt, measurement.totalTokens ?? 0, measurement.knownTokens).run();
+  }
+  await insert.run();
 }
 
 function logWrite(env: UsageWriterEnv, ctx: ExecutionContext, event: UsageEvent, measurement: UsageMeasurement): void {
@@ -176,10 +184,15 @@ export function instrumentUsageResponse(env: UsageWriterEnv, ctx: ExecutionConte
   let firstTokenAt: number | null = null;
   let textBuffer = "";
   let captureTruncated = false;
+  let streamFailed = false;
   let finalized = false;
 
   const consumePayload = (payload: unknown, streaming: boolean) => {
-    const usage = extractTokenUsage(payload);
+    const root = object(payload);
+    if (root?.error || root?.type === "error" || root?.type === "response.failed") streamFailed = true;
+    // Adapted Anthropic streams start with protocol-required placeholder zeros.
+    // Only their terminal usage comes from the upstream.
+    const usage = event.protocolAdapted && root?.type === "message_start" ? EMPTY_USAGE : extractTokenUsage(payload);
     if (usage.inputTokens !== null || usage.outputTokens !== null || usage.totalTokens !== null) {
       exact = mergeUsage(exact, usage);
       hasExact = true;
@@ -238,7 +251,7 @@ export function instrumentUsageResponse(env: UsageWriterEnv, ctx: ExecutionConte
     const generationMs = firstTokenMs === null ? durationMs : Math.max(1, durationMs - firstTokenMs);
     const tpsWindowMs = event.protocolAdapted ? Math.max(1, durationMs) : generationMs;
     const outputTps = outputTokens > 0 ? Number((outputTokens / (tpsWindowMs / 1000)).toFixed(2)) : null;
-    logWrite(env, ctx, event, { inputTokens, outputTokens, totalTokens, knownTokens, firstTokenMs, durationMs, outputTps, usageSource: hasExact ? mixed ? "mixed" : "exact" : "estimated", completed });
+    logWrite(env, ctx, event, { inputTokens, outputTokens, totalTokens, knownTokens, firstTokenMs, durationMs, outputTps, usageSource: hasExact ? mixed ? "mixed" : "exact" : "estimated", completed: completed && !streamFailed });
   };
 
   const monitored = new ReadableStream<Uint8Array>({
@@ -269,7 +282,7 @@ export async function getUsageSummary(env: Env, query: UsageQuery): Promise<Reco
   const [summaryResult, dailyProvidersResult, providersResult, modelsResult, modelCountResult, logsResult, logCountResult] = await env.USAGE.batch([
     env.USAGE.prepare(`SELECT
       COUNT(*) AS requests,
-      SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS successes,
+      SUM(CASE WHEN status BETWEEN 200 AND 299 AND completed = 1 THEN 1 ELSE 0 END) AS successes,
       COALESCE(SUM(input_tokens), 0) AS input_tokens,
       COALESCE(SUM(output_tokens), 0) AS output_tokens,
       COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -287,7 +300,7 @@ export async function getUsageSummary(env: Env, query: UsageQuery): Promise<Reco
       GROUP BY day, provider_id, provider_name ORDER BY day, provider_name`).bind(since),
     env.USAGE.prepare(`SELECT provider_name AS name, COUNT(*) AS requests,
       COALESCE(SUM(total_tokens), 0) AS total_tokens,
-      SUM(CASE WHEN status < 200 OR status >= 300 THEN 1 ELSE 0 END) AS errors
+      SUM(CASE WHEN status < 200 OR status >= 300 OR completed = 0 THEN 1 ELSE 0 END) AS errors
       FROM usage_events WHERE created_at >= ? GROUP BY provider_id, provider_name
       ORDER BY requests DESC LIMIT 20`).bind(since),
     env.USAGE.prepare(`SELECT provider_name, model AS name, COUNT(*) AS requests,
@@ -297,7 +310,7 @@ export async function getUsageSummary(env: Env, query: UsageQuery): Promise<Reco
       ROUND(AVG(output_tps), 2) AS avg_output_tps,
       ROUND(AVG(first_token_ms)) AS avg_first_token_ms,
       ROUND(AVG(duration_ms)) AS avg_duration_ms,
-      SUM(CASE WHEN status < 200 OR status >= 300 THEN 1 ELSE 0 END) AS errors
+      SUM(CASE WHEN status < 200 OR status >= 300 OR completed = 0 THEN 1 ELSE 0 END) AS errors
       FROM usage_events WHERE created_at >= ? GROUP BY provider_id, provider_name, model
       ORDER BY requests DESC, total_tokens DESC LIMIT ? OFFSET ?`).bind(since, query.modelPageSize, modelOffset),
     env.USAGE.prepare(`SELECT COUNT(*) AS total FROM (

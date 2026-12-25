@@ -7,14 +7,17 @@
     "dev": "wrangler dev",
     "sync:cf-models": "node scripts/sync-workers-ai-models.mjs",
     "deploy": "npm run sync:cf-models && wrangler deploy",
-    "check": "tsc --noEmit && wrangler deploy --dry-run",
+    "types": "wrangler types",
+    "check": "wrangler types --config wrangler.example.jsonc && tsc --noEmit && wrangler deploy --dry-run --config wrangler.example.jsonc",
     "test": "vitest run"
   },
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "latest",
-    "@types/node": "^26.3.0",
-    "typescript": "latest",
-    "vitest": "latest",
-    "wrangler": "latest"
+    "@types/node": "26.3.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.11",
+    "wrangler": "4.125.0"
   }
 }

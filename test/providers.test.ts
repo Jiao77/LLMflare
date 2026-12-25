@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { discoverProviderModels, enabledProviderModels, inferredProviderFreeModels, internalModelId, messagesToChat, normalizeProviderFreeModels, openRouterFreeModels, providerBaseUrl, publicModelId, reconcileEnabledModels, sanitizeGroqMessages, siliconFlowFreeModels, uniqueModels, zhipuFreeModels } from "../src/providers";
+import { chatToResponsesPayload, discoverProviderModels, enabledProviderModels, inferredProviderFreeModels, internalModelId, messagesToChat, normalizeProviderFreeModels, openRouterFreeModels, providerBaseUrl, publicModelId, reconcileEnabledModels, sanitizeGroqMessages, siliconFlowFreeModels, uniqueModels, zhipuFreeModels } from "../src/providers";
 import type { Provider } from "../src/types";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -208,6 +208,14 @@ describe("Messages request compatibility", () => {
       { role: "assistant", content: "Checking", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"q":"edge"}' } }] },
       { role: "tool", tool_call_id: "call_1", content: "found" },
     ]);
+  });
+});
+
+describe("Responses completion status", () => {
+  it("preserves max-token truncation as incomplete instead of successful completion", () => {
+    const response = chatToResponsesPayload({ choices: [{ finish_reason: "length", message: { content: "partial" } }] });
+    expect(response.status).toBe("incomplete");
+    expect(response.incomplete_details).toEqual({ reason: "max_output_tokens" });
   });
 });
 

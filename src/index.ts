@@ -11,14 +11,14 @@ import {
   chatToMessagesPayload,
   chatToResponsesPayload,
 } from "./providers";
-import { authenticateClient, getProviders } from "./store";
+import { authenticateClient } from "./client-keys";
+import { getProviders } from "./store";
 import { chatStreamToMessages, chatStreamToResponses } from "./streaming";
 import type { Env, GatewayRequest, Provider } from "./types";
 import { instrumentUsageResponse } from "./usage";
-import { enforceClientLimits } from "./limits";
+import { enforceClientLimits, pruneClientQuota } from "./limits";
 import { bearer, cors, error, HttpError, json, readJson } from "./utils";
 
-const NVIDIA_MESSAGES_FIRST_BYTE_TIMEOUT_MS = 60_000;
 const MAX_UPSTREAM_ERROR_BYTES = 16_384;
 
 async function boundedResponseText(response: Response, maxBytes = MAX_UPSTREAM_ERROR_BYTES): Promise<string> {
@@ -116,13 +116,17 @@ async function gateway(request: Request, env: Env, ctx: ExecutionContext, path: 
   }
   if (request.method !== "POST") return error("仅支持 POST", 405);
   const body = await readJson<GatewayRequest>(request);
-  const limitError = await enforceClientLimits(env, ctx, clientKey, body, path);
-  if (limitError) return limitError;
+  if (body.model !== undefined && typeof body.model !== "string") return error("model 必须是字符串");
+  if (body.provider !== undefined && typeof body.provider !== "string") return error("provider 必须是字符串");
+  if (body.stream !== undefined && typeof body.stream !== "boolean") return error("stream 必须是布尔值");
   let provider = resolveProvider(providers, body);
   if (!provider) return error(body.model ? "该模型未启用或不属于指定提供商" : "没有可用的 AI 提供商", body.model ? 400 : 503, body.model ? "model_not_enabled" : "provider_unavailable");
   const enabledModels = enabledProviderModels(provider);
   if (!body.model) body.model = provider.defaultModel && enabledModels.includes(provider.defaultModel) ? provider.defaultModel : enabledModels[0];
   if (!body.model) return error("请求与提供商均未指定模型", 400);
+  const quotaId = crypto.randomUUID();
+  const limitError = await enforceClientLimits(env, clientKey, body, path, quotaId);
+  if (limitError) return limitError;
   const usageProvider = provider;
   const usageModel = body.model;
   const shape = path.includes("responses") ? "responses" : path.includes("messages") || path.endsWith("/message") ? "messages" : "chat";
@@ -145,8 +149,7 @@ async function gateway(request: Request, env: Env, ctx: ExecutionContext, path: 
     if (shape === "responses" && (provider.type === "groq" || workersRest)) response = await proxyOpenAICompatible(provider, body, "responses", request.signal);
     else {
       protocolAdapted = shape !== "chat";
-      const firstByteTimeoutMs = shape === "messages" && usageProvider.type === "nvidia" ? NVIDIA_MESSAGES_FIRST_BYTE_TIMEOUT_MS : undefined;
-      const upstream = await proxyOpenAICompatible(provider, shape === "chat" ? body : messagesToChat(body), "chat/completions", request.signal, firstByteTimeoutMs);
+      const upstream = await proxyOpenAICompatible(provider, shape === "chat" ? body : messagesToChat(body), "chat/completions", request.signal);
       if (!upstream.ok) response = shape === "messages" ? await messagesError(upstream, usageProvider.name) : upstream;
       else if (shape === "chat") response = upstream;
       else if (body.stream) response = shape === "messages" ? chatStreamToMessages(upstream, body.model) : chatStreamToResponses(upstream, body.model);
@@ -158,6 +161,7 @@ async function gateway(request: Request, env: Env, ctx: ExecutionContext, path: 
     }
   }
   return instrumentUsageResponse(env, ctx, response, {
+    quotaId,
     clientKeyId: clientKey.id,
     endpoint: path,
     providerId: usageProvider.id,
@@ -207,5 +211,8 @@ export default {
       }
     }
     return cors(request, response);
-  }
+  },
+  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+    await pruneClientQuota(env, Date.now());
+  },
 } satisfies ExportedHandler<Env>;

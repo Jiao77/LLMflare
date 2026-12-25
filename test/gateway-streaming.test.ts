@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import { chatStreamToResponses } from "../src/streaming";
 import { sha256 } from "../src/utils";
 import type { Env, Provider } from "../src/types";
 
@@ -34,8 +35,17 @@ function upstreamToolStream(): Response {
 async function environment(provider: Provider): Promise<Env> {
   const clientKey = { id: "key-1", name: "Test", hash: await sha256("test-client-key"), prefix: "test", enabled: true, createdAt: "2026-08-26T00:00:00Z" };
   return {
-    CONFIG: { get: vi.fn(async (key: string) => key === "providers:v1" ? [provider] : [clientKey]) },
-    USAGE: { prepare: vi.fn(() => ({ bind: () => ({ run: async () => ({}) }) })) },
+    CONFIG: { get: vi.fn(async () => [provider]) },
+    USAGE: (() => {
+      const prepare = vi.fn((query: string) => ({
+        bind: () => ({
+          run: async () => ({}),
+          first: async () => query.includes("client_key_migration") ? { ...clientKey, enabled: 1 } : null,
+        }),
+        first: async () => query.includes("client_key_migration") ? { ...clientKey, enabled: 1 } : null,
+      }));
+      return { prepare, withSession: vi.fn(() => ({ prepare })) };
+    })(),
     ASSETS: { fetch: vi.fn(async () => new Response("not found", { status: 404 })) },
   } as unknown as Env;
 }
@@ -62,6 +72,14 @@ afterEach(() => {
 });
 
 describe("cross-protocol gateway streaming", () => {
+  it("marks a token-limited Responses stream incomplete", async () => {
+    const upstream = new Response('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
+    const text = await chatStreamToResponses(upstream, "model").text();
+    expect(text).toContain("event: response.incomplete");
+    expect(text).toContain('"status":"incomplete"');
+    expect(text).not.toContain("event: response.completed");
+  });
+
   it("does not expose a bare /message alias", async () => {
     const env = await environment(provider());
     const response = await requestWithEnvironment("/message", { messages: [{ role: "user", content: "hi" }] }, env);

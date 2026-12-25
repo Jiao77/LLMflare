@@ -28,13 +28,13 @@ describe("client usage limits", () => {
 
   it("injects a maximum output size when the client omits one", async () => {
     const body: Record<string, unknown> = { model: "provider/model" };
-    const response = await enforceClientLimits({} as Env, ctx, key({ maxOutputTokensPerRequest: 1024 }), body, "/v1/responses");
+    const response = await enforceClientLimits({} as Env, key({ maxOutputTokensPerRequest: 1024 }), body, "/v1/responses", "quota-1");
     expect(response).toBeNull();
     expect(body.max_output_tokens).toBe(1024);
   });
 
   it("rejects an output size above the key limit", async () => {
-    const response = await enforceClientLimits({} as Env, ctx, key({ maxOutputTokensPerRequest: 512 }), { max_tokens: 513 }, "/v1/chat/completions");
+    const response = await enforceClientLimits({} as Env, key({ maxOutputTokensPerRequest: 512 }), { max_tokens: 513 }, "/v1/chat/completions", "quota-1");
     expect(response?.status).toBe(429);
     await expect(response?.json()).resolves.toMatchObject({ error: { type: "quota_exceeded" } });
   });
@@ -42,17 +42,27 @@ describe("client usage limits", () => {
   it("atomically rejects a request when the current minute bucket is full", async () => {
     const first = vi.fn(async () => null);
     const statement = { bind: vi.fn(() => ({ first })) };
-    const env = { USAGE: { prepare: vi.fn(() => statement) } } as unknown as Env;
-    const response = await enforceClientLimits(env, ctx, key({ requestsPerMinute: 2 }), {}, "/v1/chat/completions", Date.UTC(2026, 7, 28, 1, 2, 30));
+    const env = { USAGE: { prepare: vi.fn(() => statement), withSession: vi.fn(() => ({ prepare: vi.fn(() => ({ bind: () => ({ first: async () => ({ daily_requests: 2, monthly_tokens: 0 }) }) })) })) } } as unknown as Env;
+    const response = await enforceClientLimits(env, key({ requestsPerMinute: 2 }), {}, "/v1/chat/completions", "quota-1", Date.UTC(2026, 7, 28, 1, 2, 30));
     expect(response?.status).toBe(429);
     expect(response?.headers.get("retry-after")).toBe("30");
   });
 
-  it("rejects a key that reached its rolling daily request quota", async () => {
-    const first = vi.fn(async () => ({ daily_requests: 5, monthly_tokens: 100 }));
-    const env = { USAGE: { prepare: vi.fn(() => ({ bind: vi.fn(() => ({ first })) })) } } as unknown as Env;
-    const response = await enforceClientLimits(env, ctx, key({ dailyRequestLimit: 5 }), {}, "/v1/chat/completions");
+  it("atomically enforces rolling daily admissions in the quota ledger", async () => {
+    const admission = vi.fn(async () => null);
+    const sessionFirst = vi.fn(async () => ({ daily_requests: 5, monthly_tokens: 100 }));
+    const env = { USAGE: {
+      prepare: vi.fn(() => ({ bind: vi.fn(() => ({ first: admission })) })),
+      withSession: vi.fn(() => ({ prepare: vi.fn(() => ({ bind: vi.fn(() => ({ first: sessionFirst })) })) })),
+    } } as unknown as Env;
+    const response = await enforceClientLimits(env, key({ dailyRequestLimit: 5 }), {}, "/v1/chat/completions", "quota-1");
     expect(response?.status).toBe(429);
+    expect(env.USAGE.prepare).toHaveBeenCalledWith(expect.stringMatching(/INSERT INTO client_quota_events[\s\S]*RETURNING id/));
     await expect(response?.json()).resolves.toMatchObject({ error: { message: expect.stringContaining("过去 24 小时") } });
+  });
+
+  it("rejects incompatible token cap fields instead of forwarding an unbounded request", async () => {
+    const response = await enforceClientLimits({} as Env, key({ maxOutputTokensPerRequest: 512 }), { max_tokens: 1000 }, "/v1/responses", "quota-1");
+    expect(response?.status).toBe(400);
   });
 });

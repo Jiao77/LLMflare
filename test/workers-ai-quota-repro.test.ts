@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { testD1 } from "./d1-fixture";
 import { enforceClientLimits } from "../src/limits";
 import { runWorkersAI } from "../src/providers";
 import { instrumentUsageResponse } from "../src/usage";
 import type { ClientKey, Env, GatewayRequest, Provider } from "../src/types";
 
-afterEach(() => vi.restoreAllMocks());
+const databases: ReturnType<typeof testD1>[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const fixture of databases.splice(0)) fixture.db.close();
+});
 
 function reproduction(reportedUsage: boolean, upstreamUsage: unknown = { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }, policy?: string) {
   const configuration: Record<string, string> = policy === undefined ? {} : { MONTHLY_QUOTA_INCLUDE_ESTIMATES: policy };
@@ -25,43 +30,13 @@ function reproduction(reportedUsage: boolean, upstreamUsage: unknown = { prompt_
     response: "This response consumes tokens.",
     ...(reportedUsage ? { usage: upstreamUsage } : {}),
   });
-  const prepare = vi.fn<D1Database["prepare"]>((query) => {
-    let boundValues: unknown[] = [];
-    const statement: D1PreparedStatement = {
-      bind: vi.fn<D1PreparedStatement["bind"]>(),
-      first: vi.fn<D1PreparedStatement["first"]>(),
-      async run() {
-        expect(query).toContain("INSERT INTO usage_events");
-        writes.push(boundValues);
-        return {
-          success: true, results: [],
-          meta: { duration: 0, size_after: 0, rows_read: 0, rows_written: 1, last_row_id: writes.length, changed_db: true, changes: 1 },
-        };
-      },
-      async all() { throw new Error("Unexpected D1 all() call"); },
-      async raw() { throw new Error("Unexpected D1 raw() call"); },
-    };
-    vi.mocked(statement.bind).mockImplementation((...values) => {
-      boundValues = values;
-      if (!query.includes("INSERT INTO usage_events")) {
-        expect(query).toContain("FROM usage_events");
-        expect(query).toMatch(/THEN (?:total_tokens|known_tokens)/);
-        const tokenIndex = query.includes("THEN known_tokens") ? 19 : 12;
-        const [dayStart, monthStart, clientKeyId, since] = values;
-        const rows = writes.filter((row) => row[2] === clientKeyId && Number(row[1]) >= Number(since));
-        vi.mocked(statement.first).mockResolvedValue({
-          daily_requests: rows.filter((row) => Number(row[1]) >= Number(dayStart)).length,
-          monthly_tokens: rows.filter((row) => Number(row[1]) >= Number(monthStart)).reduce((total, row) => total + Number(row[tokenIndex]), 0),
-        });
-      }
-      return statement;
-    });
-    return statement;
-  });
+  const fixture = testD1();
+  databases.push(fixture);
+  fixture.migrateAll();
   const env = {
     ...configuration,
     AI: { run: (model: string, input: unknown) => run(model, input) } as Ai,
-    USAGE: { prepare: (query: string) => prepare(query) },
+    USAGE: fixture.binding,
   } as Env;
 
   async function request(shape: "chat" | "messages" | "responses", stream = false): Promise<Response> {
@@ -69,16 +44,18 @@ function reproduction(reportedUsage: boolean, upstreamUsage: unknown = { prompt_
     const body: GatewayRequest = {
       model: provider.models[0], stream, messages: [{ role: "user", content: "Please say hello." }],
     };
-    const denied = await enforceClientLimits(env, ctx, key, body, endpoint, now);
+    const quotaId = crypto.randomUUID();
+    const denied = await enforceClientLimits(env, key, body, endpoint, quotaId, now);
     if (denied) return denied;
     const response = await runWorkersAI(env, provider, body, shape);
     const monitored = instrumentUsageResponse(env, ctx, response, {
-      clientKeyId: key.id, endpoint, providerId: provider.id, providerName: provider.name,
+      quotaId, clientKeyId: key.id, endpoint, providerId: provider.id, providerName: provider.name,
       providerType: provider.type, model: body.model!, status: response.status,
       startedAt: now, streaming: stream, protocolAdapted: shape !== "chat",
     }, body);
     const payload = await monitored.text();
     await Promise.all(pending.splice(0));
+    writes.splice(0, writes.length, ...fixture.db.prepare("SELECT * FROM usage_events ORDER BY rowid").all().map(Object.values));
     return new Response(payload, { status: monitored.status, headers: monitored.headers });
   }
 
